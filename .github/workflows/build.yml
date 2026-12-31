@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -29,7 +29,11 @@ jobs:
           git add tools/ownership-test.py
           git diff --cached --stat
           git archive --format=zip --prefix=APP-3.3.9-r1/ -o ../APP-3.3.9-r1-source.zip "$(git write-tree)"
-          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          if [[ -d /Applications/Xcode_26.3.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app
+          else
+            sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          fi
           xcodebuild -version
       - name: Test ownership cache
         working-directory: source
@@ -46,10 +50,12 @@ jobs:
           test "$(plutil -extract CFBundleVersion raw "$RUNNER_TEMP/app.plist")" = 2
           test "$(plutil -extract CFBundleShortVersionString raw "$RUNNER_TEMP/app.plist")" = 3.3.9
           unzip -p APP-3.3.9-r1.ipa Payload/APP.app/APP > "$RUNNER_TEMP/executable"
-          lipo -verify_arch arm64 "$RUNNER_TEMP/executable"
+          lipo "$RUNNER_TEMP/executable" -archs
+          lipo "$RUNNER_TEMP/executable" -verify_arch arm64
           shasum -a 256 APP-3.3.9-r1.ipa APP-3.3.9-r1-source.zip | tee SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && hashFiles('APP-3.3.9-r1.ipa') != '' }}
         with:
           name: APP-3.3.9-r1-IPA
           path: APP-3.3.9-r1.ipa
@@ -62,6 +68,7 @@ jobs:
           archive: false
           if-no-files-found: error
       - name: Run local downloader regression
+        if: ${{ !cancelled() && hashFiles('source/tools/download-harness/run.sh') != '' }}
         working-directory: source
         run: /bin/zsh tools/download-harness/run.sh
       - uses: actions/upload-artifact@v7
