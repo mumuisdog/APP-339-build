@@ -1,0 +1,75 @@
+name: APP 3.3.9 r1
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: pxx917144686/APP
+          ref: db71d8f39605a0f66232e47b4bccc5981797e7c2
+          path: source
+          persist-credentials: false
+      - name: Apply fixes and select Xcode
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "db71d8f39605a0f66232e47b4bccc5981797e7c2"
+          git apply --index --whitespace=error ../fix.patch
+          cp ../ownership-test.py tools/ownership-test.py
+          git add tools/ownership-test.py
+          git diff --cached --stat
+          git archive --format=zip --prefix=APP-3.3.9-r1/ -o ../APP-3.3.9-r1-source.zip "$(git write-tree)"
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version
+      - name: Test ownership cache
+        working-directory: source
+        run: python3 tools/ownership-test.py
+      - name: Compile release without signing
+        working-directory: source
+        run: make ipa
+      - name: Check and package
+        run: |
+          set -euo pipefail
+          mv source/APP.ipa APP-3.3.9-r1.ipa
+          unzip -tq APP-3.3.9-r1.ipa
+          unzip -p APP-3.3.9-r1.ipa Payload/APP.app/Info.plist > "$RUNNER_TEMP/app.plist"
+          test "$(plutil -extract CFBundleVersion raw "$RUNNER_TEMP/app.plist")" = 2
+          test "$(plutil -extract CFBundleShortVersionString raw "$RUNNER_TEMP/app.plist")" = 3.3.9
+          unzip -p APP-3.3.9-r1.ipa Payload/APP.app/APP > "$RUNNER_TEMP/executable"
+          lipo -verify_arch arm64 "$RUNNER_TEMP/executable"
+          shasum -a 256 APP-3.3.9-r1.ipa APP-3.3.9-r1-source.zip | tee SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: APP-3.3.9-r1-IPA
+          path: APP-3.3.9-r1.ipa
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: APP-3.3.9-r1-source
+          path: APP-3.3.9-r1-source.zip
+          archive: false
+          if-no-files-found: error
+      - name: Run local downloader regression
+        working-directory: source
+        run: /bin/zsh tools/download-harness/run.sh
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: diagnostics
+          path: |
+            /tmp/app_build.log
+            source/tools/download-harness/.harness_tmp/log_*.txt
+          include-hidden-files: true
+          if-no-files-found: ignore

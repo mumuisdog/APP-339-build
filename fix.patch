@@ -1,0 +1,179 @@
+diff --git a/APP/Services/Store/PurchaseManager.swift b/APP/Services/Store/PurchaseManager.swift
+--- a/APP/Services/Store/PurchaseManager.swift
++++ b/APP/Services/Store/PurchaseManager.swift
+@@ -24,7 +24,6 @@
+ 
+     private struct OwnershipCacheEntry: Codable {
+         let owned: Bool
+-        let songListData: Data?
+     }
+ 
+     private static let ownershipCacheMaxAge: TimeInterval = 7 * 24 * 60 * 60
+@@ -40,17 +39,14 @@
+             key: key,
+             maxAge: Self.ownershipCacheMaxAge
+         ), entry.owned else { return nil }
+-        var songList: [[String: Any]]? = nil
+-        if let data = entry.songListData,
+-           let array = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
+-            songList = array
+-        }
+-        return (true, songList)
+-    }
+-
+-    private func cacheOwnership(trackId: String, account: Account, songList: [[String: Any]]?) {
+-        let data = songList.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+-        let entry = OwnershipCacheEntry(owned: true, songListData: data)
++        // Decode the ownership flag only. Ignore old, possibly expired response payloads.
++        return (true, nil)
++    }
++
++    private func cacheOwnership(trackId: String, account: Account) {
++        // Store replies are property lists. Nested Data/Date values are not JSON objects.
++        // Keep the live response in this transaction and never put it in the disk cache.
++        let entry = OwnershipCacheEntry(owned: true)
+         DiskCache.shared.write(entry, key: ownershipCacheKey(trackId: trackId, account: account))
+     }
+ 
+@@ -73,7 +69,7 @@
+                     account: account
+                 )
+                 let owned = !downloadResult.response.songList.isEmpty
+-                if owned { cacheOwnership(trackId: trackId, account: account, songList: downloadResult.rawSongList) }
++                if owned { cacheOwnership(trackId: trackId, account: account) }
+                 return .success((owned: owned,
+                                  songList: owned ? downloadResult.rawSongList : nil))
+             } catch let storeError as StoreError {
+@@ -85,7 +81,7 @@
+                             account: account
+                         )
+                         let owned = !redownloadResponse.songList.isEmpty
+-                        if owned { cacheOwnership(trackId: trackId, account: account, songList: nil) }
++                        if owned { cacheOwnership(trackId: trackId, account: account) }
+                         return .success((owned: owned, songList: nil))
+                     } catch {
+                         return handleOwnershipError(error, isFree: isFree).map { (owned: $0, songList: nil) }
+diff --git a/APP/Services/Download/AppStoreDownloadManager.swift b/APP/Services/Download/AppStoreDownloadManager.swift
+--- a/APP/Services/Download/AppStoreDownloadManager.swift
++++ b/APP/Services/Download/AppStoreDownloadManager.swift
+@@ -568,7 +568,8 @@
+     ) {
+         let downloadId = downloadId ?? UUID().uuidString
+ 
+-        if hasActiveDownload(for: downloadId) || sessions[downloadId]?.isStarting == true {
++        // hasActiveDownload already checks isStarting under stateLock.
++        if hasActiveDownload(for: downloadId) {
+             attachHandlers(for: downloadId, progressHandler: progressHandler, completion: completion)
+             return
+         }
+diff --git a/APP/Services/Download/UnifiedDownloadManager.swift b/APP/Services/Download/UnifiedDownloadManager.swift
+--- a/APP/Services/Download/UnifiedDownloadManager.swift
++++ b/APP/Services/Download/UnifiedDownloadManager.swift
+@@ -560,6 +560,8 @@
+                 return
+             }
+ 
++            guard self.isCurrentAttempt(attempt, for: request) else { return }
++            DiagnosticsLog.log("r1 check purchase")
+             let purchaseResult = await purchaseManager.purchaseAppIfNeeded(
+                 appIdentifier: String(request.package.identifier),
+                 account: storeAccount,
+@@ -567,6 +569,8 @@
+                 isFree: request.package.isFree
+             )
+ 
++            guard self.isCurrentAttempt(attempt, for: request) else { return }
++            DiagnosticsLog.log("r1 purchase returned")
+             switch purchaseResult {
+             case .success(let purchase):
+                 let ownershipSongList = purchase.downloadSongList ?? []
+@@ -600,6 +604,7 @@
+                     }
+                 }
+ 
++                guard self.isCurrentAttempt(attempt, for: request) else { return }
+                 if effectiveVersionId != request.versionId {
+                     request.versionId = effectiveVersionId
+                 }
+@@ -1025,6 +1030,8 @@
+     private func reportIslandProgress(_ request: DownloadRequest) {
+         guard request.runtime.status != .completed else { return }
+         guard !InstallLog.insideLiveContainer else { return }
++        // Avoid evaluating shared-container icon arguments for a disabled activity.
++        guard IslandSettings.shared.isVisible(IslandTaskKind.download) else { return }
+ 
+         let status: String
+         let phase: String
+diff --git a/APP/Vendor/CrashGuard.m b/APP/Vendor/CrashGuard.m
+--- a/APP/Vendor/CrashGuard.m
++++ b/APP/Vendor/CrashGuard.m
+@@ -1,6 +1,7 @@
+ #import "CrashGuard.h"
+ 
+ #import <errno.h>
++#import <fcntl.h>
+ #import <execinfo.h>
+ #import <pthread.h>
+ #import <setjmp.h>
+@@ -106,6 +107,11 @@
+         cg_write_fd(fd, "\n");
+     }
+ 
++    // Let the system unwind a fatal crash. Keep the short local signal record.
++    if (!guarded) {
++        close(fd);
++        return;
++    }
+     void *frames[32];
+     int count = backtrace(frames, 32);
+     if (count > 0) {
+@@ -140,8 +146,8 @@
+     memset(&dfl, 0, sizeof(dfl));
+     dfl.sa_handler = SIG_DFL;
+     sigemptyset(&dfl.sa_mask);
+-    sigaction(sig, &dfl, NULL);
+-    raise(sig);
++    // The signal remains masked until this handler returns.
++    if (sigaction(sig, &dfl, NULL) == 0 && raise(sig) == 0) return;
+     _exit(sig + 128);
+ }
+ 
+diff --git a/APP.xcodeproj/project.pbxproj b/APP.xcodeproj/project.pbxproj
+--- a/APP.xcodeproj/project.pbxproj
++++ b/APP.xcodeproj/project.pbxproj
+@@ -537,7 +537,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = APP/Resources/APP.entitlements;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Manual;
+-				CURRENT_PROJECT_VERSION = 1;
++				CURRENT_PROJECT_VERSION = 2;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_APP_SANDBOX = YES;
+ 				ENABLE_HARDENED_RUNTIME = YES;
+@@ -616,7 +616,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = APP/Resources/APP.entitlements;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Manual;
+-				CURRENT_PROJECT_VERSION = 1;
++				CURRENT_PROJECT_VERSION = 2;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_APP_SANDBOX = YES;
+ 				ENABLE_HARDENED_RUNTIME = YES;
+@@ -693,7 +693,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = APPWidget/APPWidgetExtension.entitlements;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Manual;
+-				CURRENT_PROJECT_VERSION = 1;
++				CURRENT_PROJECT_VERSION = 2;
+ 				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = NO;
+ 				INFOPLIST_FILE = APPWidget/Info.plist;
+@@ -725,7 +725,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = APPWidget/APPWidgetExtension.entitlements;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Manual;
+-				CURRENT_PROJECT_VERSION = 1;
++				CURRENT_PROJECT_VERSION = 2;
+ 				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = NO;
+ 				INFOPLIST_FILE = APPWidget/Info.plist;
